@@ -1,7 +1,6 @@
 package com.local.carpe
 
 import android.content.Context
-import android.database.sqlite.SQLiteDatabase
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.net.Uri
@@ -15,8 +14,6 @@ import android.telecom.ConnectionService
 import android.telecom.DisconnectCause
 import android.telecom.PhoneAccountHandle
 import android.telecom.TelecomManager
-import android.util.Log
-import java.io.File
 import java.util.Locale
 
 class CarpeConnectionService : ConnectionService() {
@@ -27,26 +24,48 @@ class CarpeConnectionService : ConnectionService() {
         val bundle = request?.extras
         val telecomExtras = bundle?.getBundle(TelecomManager.EXTRA_INCOMING_CALL_EXTRAS)
         
-        val name = telecomExtras?.getString("EXTRA_CALLER_NAME") ?: bundle?.getString("EXTRA_CALLER_NAME") ?: "Carpe Diem"
+        val name = telecomExtras?.getString(CallManager.EXTRA_CALLER_NAME)
+            ?: bundle?.getString(CallManager.EXTRA_CALLER_NAME)
+            ?: "Carpe Diem"
         val numberUri = bundle?.getParcelable<Uri>(TelecomManager.EXTRA_INCOMING_CALL_ADDRESS)
-        val taskId = telecomExtras?.getString("EXTRA_TASK_ID") ?: bundle?.getString("EXTRA_TASK_ID") ?: ""
-        val audioPath = telecomExtras?.getString("EXTRA_AUDIO_PATH") ?: bundle?.getString("EXTRA_AUDIO_PATH")
+        val taskId = telecomExtras?.getString(CallManager.EXTRA_TASK_ID)
+            ?: bundle?.getString(CallManager.EXTRA_TASK_ID)
+            ?: ""
+        val audioPath = telecomExtras?.getString(CallManager.EXTRA_AUDIO_PATH)
+            ?: bundle?.getString(CallManager.EXTRA_AUDIO_PATH)
 
         val connection = CarpeConnection(applicationContext, taskId, name, audioPath)
-        connection.setAddress(numberUri, TelecomManager.PRESENTATION_ALLOWED)
+        if (numberUri != null) {
+            connection.setAddress(numberUri, TelecomManager.PRESENTATION_ALLOWED)
+        }
         connection.setCallerDisplayName(name, TelecomManager.PRESENTATION_ALLOWED)
+        connection.audioModeIsVoip = true
         connection.setInitializing()
         connection.setRinging()
-        connection.audioModeIsVoip = true
-        
+
         return connection
     }
-    
+
     override fun onCreateIncomingConnectionFailed(
         connectionManagerPhoneAccount: PhoneAccountHandle?,
         request: ConnectionRequest?
     ) {
         super.onCreateIncomingConnectionFailed(connectionManagerPhoneAccount, request)
+        val bundle = request?.extras
+        val telecomExtras = bundle?.getBundle(TelecomManager.EXTRA_INCOMING_CALL_EXTRAS)
+        val taskId = telecomExtras?.getString(CallManager.EXTRA_TASK_ID)
+            ?: bundle?.getString(CallManager.EXTRA_TASK_ID)
+            ?: ""
+        val name = telecomExtras?.getString(CallManager.EXTRA_CALLER_NAME)
+            ?: bundle?.getString(CallManager.EXTRA_CALLER_NAME)
+            ?: "Carpe Diem"
+        val number = telecomExtras?.getString(CallManager.EXTRA_CALLER_NUMBER)
+            ?: bundle?.getString(CallManager.EXTRA_CALLER_NUMBER)
+            ?: "Reminder"
+        val audioPath = telecomExtras?.getString(CallManager.EXTRA_AUDIO_PATH)
+            ?: bundle?.getString(CallManager.EXTRA_AUDIO_PATH)
+
+        CallManager.showFallbackIncomingCall(applicationContext, taskId, name, number, audioPath)
     }
 }
 
@@ -206,26 +225,7 @@ class CarpeConnection(
         if (!isTaskHandled) {
             updateTaskStatusInDatabase("MISSED")
 
-            // Trigger Missed Task Notification
-            val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-            val iconResId = context.resources.getIdentifier("ic_notification", "drawable", context.packageName)
-            val smallIconId = if (iconResId != 0) iconResId else android.R.drawable.ic_dialog_info
-
-            val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)
-            val pendingIntent = android.app.PendingIntent.getActivity(
-                context,
-                0,
-                launchIntent,
-                android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
-            )
-
-            val builder = android.app.Notification.Builder(context, "task_reminders")
-                .setSmallIcon(smallIconId)
-                .setContentTitle("Missed Task")
-                .setContentText(name)
-                .setAutoCancel(true)
-                .setContentIntent(pendingIntent)
-            notificationManager.notify(System.currentTimeMillis().toInt(), builder.build())
+            CallManager.showMissedTaskNotification(context, name)
         }
         setDisconnected(DisconnectCause(DisconnectCause.REJECTED))
         destroyConnection()
@@ -259,74 +259,10 @@ class CarpeConnection(
     }
 
     private fun updateTaskStatusInDatabase(status: String) {
-        if (taskId.isEmpty()) return
-        try {
-            val appFlutterDir = context.getDir("flutter", Context.MODE_PRIVATE)
-            val dbFile = File(appFlutterDir, "carpe_diem.db")
-            Log.d("DatabaseDiagnostics", "[Kotlin] resolved_path=${dbFile.absolutePath}")
-
-            if (!dbFile.exists()) return
-
-            val db = SQLiteDatabase.openDatabase(
-                dbFile.absolutePath,
-                null,
-                SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING
-            )
-            logDatabaseDiagnostics(db, dbFile)
-            db.execSQL("UPDATE tasks SET status = ? WHERE id = ?", arrayOf(status, taskId))
-            db.close()
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
+        CallManager.updateTaskStatusInDatabase(context, taskId, status)
     }
-    
+
     private fun snoozeTaskInDatabase(newTimestamp: Long) {
-        if (taskId.isEmpty()) return
-        try {
-            val appFlutterDir = context.getDir("flutter", Context.MODE_PRIVATE)
-            val dbFile = File(appFlutterDir, "carpe_diem.db")
-            Log.d("DatabaseDiagnostics", "[Kotlin] resolved_path=${dbFile.absolutePath}")
-
-            if (!dbFile.exists()) return
-
-            val db = SQLiteDatabase.openDatabase(
-                dbFile.absolutePath,
-                null,
-                SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING
-            )
-            logDatabaseDiagnostics(db, dbFile)
-            db.execSQL(
-                "UPDATE tasks SET due_date = ?, status = 'PENDING' WHERE id = ?",
-                arrayOf(newTimestamp, taskId)
-            )
-            db.close()
-
-            CallManager.scheduleNativeAlarm(
-                context,
-                taskId,
-                name,
-                "Reminder",
-                audioPath,
-                newTimestamp
-            )
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
-    }
-
-    private fun logDatabaseDiagnostics(db: SQLiteDatabase, dbFile: File) {
-        // Temporary diagnostics: retain these logs until Flutter and native paths
-        // and connection-level SQLite settings have been compared on a device.
-        Log.d("DatabaseDiagnostics", "[Kotlin] path=${dbFile.absolutePath}")
-        db.rawQuery("PRAGMA journal_mode;", null).use { cursor ->
-            if (cursor.moveToFirst()) {
-                Log.d("DatabaseDiagnostics", "[Kotlin] journal_mode=${cursor.getString(0)}")
-            }
-        }
-        db.rawQuery("PRAGMA busy_timeout;", null).use { cursor ->
-            if (cursor.moveToFirst()) {
-                Log.d("DatabaseDiagnostics", "[Kotlin] busy_timeout=${cursor.getLong(0)}")
-            }
-        }
+        CallManager.snoozeTaskInDatabase(context, taskId, name, audioPath, newTimestamp)
     }
 }
